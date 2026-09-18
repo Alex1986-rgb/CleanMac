@@ -2068,5 +2068,61 @@ class TestAutopilotThresholds(unittest.TestCase):
         self.assertIn("SWAP_WARN_PCT", sh)
 
 
+class TestAutopilotDiskGuard(unittest.TestCase):
+    """Страж диска: место кончалось молча, и мак тормозил при спокойной памяти."""
+
+    def _sh(self):
+        with open(os.path.join(REPO_ROOT, "autopilot", "optimize.sh"), encoding="utf-8") as f:
+            return f.read()
+
+    def _block(self):
+        sh = self._sh()
+        start = sh.index("# ---------- страж диска ----------")
+        end = sh.index("# Регулярный снимок вкладок", start)
+        return sh[start:end]
+
+    def _run_block(self, warn_mb, opt_dir):
+        # Блок гоняется отдельно: log и notify подменены записью в файл,
+        # чтобы тест не слал настоящих уведомлений.
+        import subprocess
+        script = ('log() { echo "LOG: $1" >> "$DIR/out"; }\n'
+                  'notify() { echo "NOTIFY: $1" >> "$DIR/out"; }\n' + self._block())
+        env = dict(os.environ, DIR=opt_dir, DISK_WARN_MB=str(warn_mb))
+        subprocess.run(["bash", "-c", script], env=env, check=True)
+        out = os.path.join(opt_dir, "out")
+        if not os.path.exists(out):
+            return []
+        with open(out, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_checked_before_no_peak_exit(self):
+        # 18.09.26: диск 122 МБ при swap 3,3 ГБ — памяти хватало, пика не было,
+        # и страж, стоящий после раннего выхода, не сработал бы никогда.
+        sh = self._sh()
+        self.assertLess(sh.index("disk_free_mb=$(df"), sh.index('[ "$peak" -eq 0 ] && exit 0'))
+
+    def test_guard_only_warns(self):
+        # Что переносить на внешний диск, решает человек: страж ничего не удаляет.
+        code = "\n".join(l for l in self._block().splitlines() if not l.lstrip().startswith("#"))
+        for bad in ("rm ", "rm -", "to_trash", "mv "):
+            self.assertNotIn(bad, code)
+
+    def test_warns_when_low_and_then_stays_quiet(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = self._run_block(10 ** 9, d)          # порог выше любого диска
+            self.assertTrue(any(l.startswith("NOTIFY: Мало места") for l in first))
+            again = self._run_block(10 ** 9, d)          # сразу же повтор
+            self.assertEqual(first, again, "повтор раньше DISK_NAG_SEC не должен уведомлять")
+
+    def test_silent_when_space_is_fine(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self._run_block(0, d), [])
+
+    def test_installer_does_not_enable_browser_closing(self):
+        # Закрытие браузеров включает только человек галочкой в «Автопилоте».
+        with open(os.path.join(REPO_ROOT, "autopilot", "install.sh"), encoding="utf-8") as f:
+            self.assertNotIn("close_browsers.on", f.read())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
