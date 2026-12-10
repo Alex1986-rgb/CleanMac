@@ -1515,7 +1515,9 @@ class TestMemoryDonut(unittest.TestCase):
         texts = " ".join(self.cv.itemcget(i, "text")
                          for i in self.cv.find_all() if self.cv.type(i) == "text")
         for k in cm.VM_KEYS:
-            self.assertIn(cm.VM_LABELS[k], texts, f"нет подписи для {k}")
+            # Подпись рисуется через L(): на английской локали (раннер CI) она
+            # английская. Тест проверяет наличие подписи, а не русский текст.
+            self.assertIn(cm.L(cm.VM_LABELS[k]), texts, f"нет подписи для {k}")
 
     def test_center_shows_used_percent(self):
         self.stub.vm = dict(self.SAMPLE)
