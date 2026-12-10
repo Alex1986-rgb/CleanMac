@@ -1,8 +1,8 @@
 cask "cleanmac" do
   # Версия = последний ОПУБЛИКОВАННЫЙ релиз с .dmg (а не версия исходников).
   # Обновляется при каждом релизе: bump version + sha256 от собранного DMG.
-  version "2.63.0"
-  sha256 "623947f43fc536bc064287ab93cbc8c8f806f3f0313327b9acc2c442c8db1b29"
+  version "2.65.0"
+  sha256 "70420952798a9b9e9f0e8872474d43f1276eaf20fbb7816d32fb5fb5a7aa761b"
 
   url "https://github.com/Alex1986-rgb/CleanMac/releases/download/v#{version}/CleanMac.dmg"
   livecheck do
