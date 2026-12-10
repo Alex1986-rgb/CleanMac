@@ -43,7 +43,30 @@ GRACE_SEC=30                      # столько ждём отмены, пре
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S')  $1" >> "$LOG"; }
 notify() {
-  osascript -e "display notification \"$2\" with title \"🧹 Mac Optimizer\" subtitle \"$1\"" 2>/dev/null
+  # Текст прогоняем через as_escape-подобное экранирование: в $1/$2 попадают
+  # имена процессов из ps, и кавычка в имени ломала AppleScript.
+  local t=${2//\\/\\\\}; t=${t//\"/\\\"}
+  local s=${1//\\/\\\\}; s=${s//\"/\\\"}
+  osascript -e "display notification \"$t\" with title \"🧹 Mac Optimizer\" subtitle \"$s\"" 2>/dev/null
+}
+
+# ---------- ротация логов ----------
+# optimize.log рос до 1,5 МБ без предела, а приложение читало его целиком.
+# Держим один архив: 1 МБ текущий + 1 МБ предыдущий.
+rotate_log() {
+  local f=$1
+  [ -f "$f" ] || return 0
+  local sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+  if [ "${sz:-0}" -gt 1048576 ]; then mv -f "$f" "$f.1" 2>/dev/null; fi
+}
+rotate_log "$LOG"; rotate_log "$DIR/metrics.jsonl"
+
+# ---------- heartbeat ----------
+# Watchdog (отдельный LaunchAgent) смотрит на этот файл: если он старше
+# 10 минут, агент завис или не запускается — watchdog делает kickstart.
+heartbeat() {
+  local now=$(date +%s)
+  echo "$now" > "$DIR/heartbeat.tmp" 2>/dev/null && mv -f "$DIR/heartbeat.tmp" "$DIR/heartbeat" 2>/dev/null
 }
 
 # ---------- сбор метрик ----------
@@ -77,10 +100,28 @@ top_one=$(/bin/ps -axo rss,comm | sort -rn | head -1 | awk '
   { n = substr($0, index($0, $2)); sub(/.*\//, "", n);
     printf "%s %.0f МБ", n, $1/1024 }' 2>/dev/null)
 
-# записать состояние для дашборда (простой JSON)
-cat > "$STATE" <<EOF
-{"ts":"$(date '+%H:%M:%S')","free_pct":$free_pct,"swap_mb":$swap_used,"swap_pct":$swap_pct,"pressure":$pressure,"ram_mb":$ram_mb,"load1":"$load1","ncpu":$ncpu}
+# df на / показывает корневой снимок системы; реальное место живёт на Data.
+disk_path=/System/Volumes/Data
+[ -d "$disk_path" ] || disk_path=/
+disk_free_mb=$(df -m "$disk_path" 2>/dev/null | awk 'NR==2{print $4}')
+
+# Состояние пишем через temp+mv: дашборд мог прочитать полузаписанный JSON.
+cat > "$STATE.tmp" <<EOF
+{"ts":"$(date '+%H:%M:%S')","epoch":$(date +%s),"free_pct":$free_pct,"swap_mb":$swap_used,"swap_pct":$swap_pct,"pressure":$pressure,"ram_mb":$ram_mb,"load1":"$load1","ncpu":$ncpu,"disk_free_mb":${disk_free_mb:-0}}
 EOF
+mv -f "$STATE.tmp" "$STATE" 2>/dev/null || true
+
+heartbeat
+
+# ---------- история метрик ----------
+# Раз в час одна строка. Через неделю видно, растёт ли swap/диск и помогает ли
+# автопилот. Файл режется ротацией выше.
+last_m=0
+[ -f "$DIR/.last_metrics" ] && read -r last_m < "$DIR/.last_metrics"
+if [ $(( $(date +%s) - ${last_m:-0} )) -ge 3600 ]; then
+  date +%s > "$DIR/.last_metrics"
+  echo "{\"ts\":$(date +%s),\"disk_free_mb\":${disk_free_mb:-0},\"swap_mb\":$swap_used,\"free_pct\":$free_pct,\"pressure\":$pressure}" >> "$DIR/metrics.jsonl"
+fi
 
 # ---------- детектор пика ----------
 # Одного «уровня 2» мало: на 8-гигабайтном маке macOS держит его почти постоянно.
@@ -102,25 +143,44 @@ fi
 # ---------- страж диска ----------
 # Тормоза бывают не только от памяти. Дважды (23.08 и 18.09.26) внутренний диск
 # заполнялся под ноль: macOS не может вырастить swap, кэши не пишутся, git копит
-# брошенные tmp_pack. Автопилот за диском не следил, и место кончалось молча.
-# 10.12.26 повторилось: свободно 237 МБ, а страж лишь предупредил. Теперь ниже
-# порога ACT (3 ГБ) он действует сам и удаляет ВОССТАНОВИМЫЕ кеши пакетных
-# менеджеров и старые логи. Пользовательские файлы, Корзина и снимки Time
-# Machine не трогаются — что переносить, по-прежнему решает человек.
+# брошенные tmp_pack. 10.12.26 повторилось: 237 МБ, и страж лишь предупредил.
+# Теперь три ступени: 20 ГБ — инфо; 10 ГБ — чистка восстанавливаемых кешей;
+# 5 ГБ — то же + thin APFS-снимков + уведомление с крупнейшими папками.
+# Пользовательские файлы, Корзина и данные не трогаются.
 # Проверка до выхода по «нет пика»: диск кончается и при спокойной памяти.
-DISK_WARN_MB=${DISK_WARN_MB:-5120}  # меньше 5 ГБ свободно — предупреждаем
-DISK_ACT_MB=${DISK_ACT_MB:-5120}    # меньше 5 ГБ — чистим кеши сами
-DISK_NAG_SEC=21600                  # не чаще раза в 6 часов
-DISK_ACT_COOLDOWN=21600             # чистка диска — тоже не чаще раза в 6 часов
+DISK_INFO_MB=${DISK_INFO_MB:-20480}   # меньше 20 ГБ — раз в сутки напоминаем
+DISK_ACT_MB=${DISK_ACT_MB:-10240}     # меньше 10 ГБ — чистим кеши (раз в 6 ч)
+DISK_URGENT_MB=${DISK_URGENT_MB:-5120} # меньше 5 ГБ — кеши + thin снимков (раз в час)
+DISK_INFO_NAG=86400                 # инфо-напоминание — раз в сутки
+DISK_WARN_NAG=21600                 # «действие отложено» — раз в 6 часов
+DISK_ACT_COOLDOWN=21600
+DISK_URGENT_COOLDOWN=3600
 DISK_FAIL_COOLDOWN=1800             # чистка упала — повторим через 30 минут
 
 # Таймаут для внешних команд. Без него зависший brew cleanup блокирует
 # launchd-прогон навсегда, и страж слепнет до ручного вмешательства.
 cap() { local t=$1; shift; /usr/bin/perl -e 'alarm shift; exec @ARGV' "$t" "$@" 2>/dev/null; }
-# df на / показывает корневой снимок системы; реальное место живёт на Data.
-disk_path=/System/Volumes/Data
-[ -d "$disk_path" ] || disk_path=/
-disk_free_mb=$(df -m "$disk_path" 2>/dev/null | awk 'NR==2{print $4}')
+
+# Ступень по свободному месту (disk_free_mb посчитан выше, на Data).
+disk_level=ok
+if [ -n "$disk_free_mb" ]; then
+  if   [ "$disk_free_mb" -lt "$DISK_URGENT_MB" ] 2>/dev/null; then disk_level=urgent
+  elif [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null; then disk_level=act
+  elif [ "$disk_free_mb" -lt "$DISK_INFO_MB" ] 2>/dev/null; then disk_level=info
+  fi
+fi
+
+# Тяжёлые команды — только когда человек не за компьютером или мак на питании.
+# На критическом диске действуем сразу: ждать простоя некогда.
+idle=$(ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}')
+[ -z "$idle" ] && idle=0
+on_ac=0
+pmset -g batt 2>/dev/null | grep -q "AC Power" && on_ac=1
+heavy_ok=0
+[ "$idle" -ge 60 ] && heavy_ok=1
+[ "$on_ac" -eq 1 ] && heavy_ok=1
+[ "$disk_level" = "urgent" ] && heavy_ok=1
+[ "${DISK_IGNORE_IDLE:-0}" = "1" ] && heavy_ok=1
 
 # Замок от наложения прогонов (brew cleanup идёт десятки секунд). Просроченный
 # замок снимаем сами, иначе один зависший прогон заблокировал бы страж навсегда.
@@ -130,15 +190,19 @@ if [ -d "$DIR/.disk_cleanup.lock" ]; then
   find "$DIR/.disk_cleanup.lock" -maxdepth 0 -mmin +20 -exec rmdir {} \; 2>/dev/null
 fi
 disk_cleaned=0
-if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null \
-   && [ ! -f "$DIR/disk_cleanup.off" ] && mkdir "$DIR/.disk_cleanup.lock" 2>/dev/null; then
-  last_act=0; last_fail=0
+if { [ "$disk_level" = "act" ] || [ "$disk_level" = "urgent" ]; } 2>/dev/null \
+   && [ ! -f "$DIR/disk_cleanup.off" ] && [ "$heavy_ok" -eq 1 ] \
+   && mkdir "$DIR/.disk_cleanup.lock" 2>/dev/null; then
+  last_act=0; last_urg=0; last_fail=0
   [ -f "$DIR/.last_disk_action" ] && read -r last_act < "$DIR/.last_disk_action"
-  [ -f "$DIR/.last_disk_fail" ] && read -r last_fail < "$DIR/.last_disk_fail"
+  [ -f "$DIR/.last_disk_urgent" ] && read -r last_urg < "$DIR/.last_disk_urgent"
+  [ -f "$DIR/.last_disk_fail" ]  && read -r last_fail < "$DIR/.last_disk_fail"
   now=$(date +%s)
-  if [ $(( now - ${last_act:-0} )) -ge "$DISK_ACT_COOLDOWN" ] \
+  wait_for="$DISK_ACT_COOLDOWN"; ref="${last_act:-0}"
+  if [ "$disk_level" = "urgent" ]; then wait_for="$DISK_URGENT_COOLDOWN"; ref="${last_urg:-0}"; fi
+  if [ $(( now - ${ref:-0} )) -ge "$wait_for" ] \
      && [ $(( now - ${last_fail:-0} )) -ge "$DISK_FAIL_COOLDOWN" ]; then
-    log "💾 Диск: ${disk_free_mb}M < ${DISK_ACT_MB}M — чищу восстанавливаемые кеши"
+    log "💾 Диск: ${disk_free_mb}M < $( [ "$disk_level" = urgent ] && echo "$DISK_URGENT_MB" || echo "$DISK_ACT_MB" )M (${disk_level}) — чищу восстанавливаемые кеши"
     okall=1
     # Кулдаун пишется ПОСЛЕ чистки: упавшая команда не должна усыплять страж на 6 часов.
     if command -v brew >/dev/null 2>&1; then cap 120 brew cleanup -s >/dev/null 2>&1 || okall=0; fi
@@ -146,6 +210,9 @@ if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null 
     if command -v bun  >/dev/null 2>&1; then cap 60 bun pm cache rm >/dev/null 2>&1 || okall=0; fi
     if command -v uv   >/dev/null 2>&1; then cap 60 uv cache prune >/dev/null 2>&1 || okall=0; fi
     if command -v pip3 >/dev/null 2>&1; then cap 60 pip3 cache purge >/dev/null 2>&1 || okall=0; fi
+    # На критическом месте удаляем локальные снимки APFS: после больших удалений
+    # они держат десятки гигабайт, а Disk Utility их не показывает.
+    [ "$disk_level" = "urgent" ] && cap 120 tmutil thinlocalsnapshots / 999999999999 4 >/dev/null 2>&1
     find "$HOME/Library/Logs" -type f -mtime +14 -delete 2>/dev/null
     sync
     sleep 2
@@ -153,7 +220,8 @@ if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null 
     freed=$(( ${disk_after_mb:-$disk_free_mb} - disk_free_mb ))
     [ "$freed" -lt 0 ] && freed=0
     if [ "$freed" -gt 0 ] || [ "$okall" -eq 1 ]; then
-      date +%s > "$DIR/.last_disk_action"
+      if [ "$disk_level" = "urgent" ]; then date +%s > "$DIR/.last_disk_urgent"
+      else date +%s > "$DIR/.last_disk_action"; fi
       # Успех снимает короткий кулдаун отказа (0 = «давно не падало»).
       echo 0 > "$DIR/.last_disk_fail"
     else
@@ -161,20 +229,39 @@ if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null 
       log "💾 Чистка кешей завершилась с ошибкой — повтор через 30 минут"
     fi
     log "💾 Освобождено ~${freed}M кешей, свободно ${disk_after_mb:-?}M"
-    notify "Мало места на диске" "Освободил ~${freed} МБ кешей. Свободно ${disk_after_mb:-?} МБ."
+    msg="Освободил ~${freed} МБ кешей. Свободно ${disk_after_mb:-?} МБ."
+    if [ "$disk_level" = "urgent" ]; then
+      # Куда ушло место — сразу в уведомление, без похода в приложение.
+      top_dirs=$(cap 45 du -sm "$HOME"/* 2>/dev/null | sort -rn | head -3 \
+        | awk '{ s=$1; $1=""; sub(/^ /,""); printf "%s %.1fГБ; ", $0, s/1024 }')
+      [ -n "$top_dirs" ] && msg="$msg Крупнее всего: $top_dirs"
+    fi
+    notify "Мало места на диске" "$msg"
     disk_cleaned=1
   fi
   rmdir "$DIR/.disk_cleanup.lock" 2>/dev/null
 fi
 
-if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_WARN_MB" ] 2>/dev/null \
-   && [ "$disk_cleaned" -eq 0 ]; then
+# Инфо-ступень (20 ГБ): напоминание раз в сутки, без действий.
+if [ "$disk_level" = "info" ] && [ "$disk_cleaned" -eq 0 ]; then
   last_disk=0
   [ -f "$DIR/.last_disk_warn" ] && read -r last_disk < "$DIR/.last_disk_warn"
-  if [ $(( $(date +%s) - ${last_disk:-0} )) -ge "$DISK_NAG_SEC" ]; then
+  if [ $(( $(date +%s) - ${last_disk:-0} )) -ge "$DISK_INFO_NAG" ]; then
     date +%s > "$DIR/.last_disk_warn"
-    log "💾 Мало места на диске: свободно ${disk_free_mb}M (порог ${DISK_WARN_MB}M)"
-    notify "Мало места на диске" "Свободно ${disk_free_mb} МБ. Без места macOS не может расширить swap — всё тормозит. Разгрузка: /mac-fix"
+    log "💾 Мало места на диске: свободно ${disk_free_mb}M (порог ${DISK_INFO_MB}M)"
+    notify "Мало места на диске" "Свободно ${disk_free_mb} МБ. Без места macOS не может расширить swap — всё тормозит."
+  fi
+fi
+
+# Действие отложено: человек работает на батарее. Говорим, что почистим в простое.
+if { [ "$disk_level" = "act" ] || [ "$disk_level" = "urgent" ]; } 2>/dev/null \
+   && [ "$disk_cleaned" -eq 0 ] && [ "$heavy_ok" -eq 0 ]; then
+  last_disk=0
+  [ -f "$DIR/.last_disk_warn" ] && read -r last_disk < "$DIR/.last_disk_warn"
+  if [ $(( $(date +%s) - ${last_disk:-0} )) -ge "$DISK_WARN_NAG" ]; then
+    date +%s > "$DIR/.last_disk_warn"
+    log "💾 Мало места (${disk_free_mb}M), чистка отложена — вы за маком на батарее"
+    notify "Мало места на диске" "Свободно ${disk_free_mb} МБ. Почищу кэши, когда вы отойдёте или подключите питание."
   fi
 fi
 

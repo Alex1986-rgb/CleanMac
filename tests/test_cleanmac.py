@@ -2129,11 +2129,17 @@ class TestAutopilotDiskGuard(unittest.TestCase):
         # Блок гоняется отдельно: log и notify подменены записью в файл,
         # чтобы тест не слал настоящих уведомлений.
         import subprocess
+        # Блок теперь живёт после расчёта места на Data — в изолированном
+        # прогоне эти переменные надо задать самим.
         script = ('log() { echo "LOG: $1" >> "$DIR/out"; }\n'
-                  'notify() { echo "NOTIFY: $1" >> "$DIR/out"; }\n' + self._block())
-        # DISK_ACT_MB=0 отключает активную чистку: тесты не должны трогать
-        # настоящие кеши машины, они проверяют только уведомления.
-        env = dict(os.environ, DIR=opt_dir, DISK_WARN_MB=str(warn_mb), DISK_ACT_MB="0")
+                  'notify() { echo "NOTIFY: $1" >> "$DIR/out"; }\n'
+                  'disk_path=/; disk_free_mb=$(df -m "$disk_path" | awk \'NR==2{print $4}\')\n'
+                  'disk_level=ok\n' + self._block())
+        # DISK_ACT_MB/DISK_URGENT_MB=0 отключают активную чистку: тесты не должны
+        # трогать настоящие кеши машины, они проверяют только уведомления.
+        # warn_mb теперь задаёт инфо-ступень (20 ГБ в бою).
+        env = dict(os.environ, DIR=opt_dir, DISK_INFO_MB=str(warn_mb),
+                   DISK_ACT_MB="0", DISK_URGENT_MB="0")
         subprocess.run(["bash", "-c", script], env=env, check=True)
         out = os.path.join(opt_dir, "out")
         if not os.path.exists(out):
@@ -2169,7 +2175,22 @@ class TestAutopilotDiskGuard(unittest.TestCase):
         code = self._block()
         self.assertIn("DISK_ACT_COOLDOWN", code)
         self.assertIn("DISK_ACT_MB", code)
-        self.assertIn("/System/Volumes/Data", code)
+        # Расчёт места вынесен выше блока (в state.json), поэтому смотрим весь скрипт.
+        self.assertIn("/System/Volumes/Data", self._sh())
+
+    def test_disk_ladder_has_three_steps(self):
+        # 20 ГБ — инфо, 10 ГБ — кеши, 5 ГБ — кеши + thin снимков.
+        code = self._block()
+        for k in ("DISK_INFO_MB", "DISK_ACT_MB", "DISK_URGENT_MB", "thinlocalsnapshots"):
+            self.assertIn(k, code)
+
+    def test_heavy_cleanup_waits_for_idle_or_power(self):
+        # Тяжёлая чистка не должна драться с человеком за диск и CPU.
+        code = self._block()
+        self.assertIn("HIDIdleTime", code)
+        self.assertIn("AC Power", code)
+        self.assertIn("heavy_ok", code)
+
 
     def test_warns_when_low_and_then_stays_quiet(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2187,6 +2208,40 @@ class TestAutopilotDiskGuard(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "autopilot", "install.sh"), encoding="utf-8") as f:
             self.assertNotIn("close_browsers.on", f.read())
 
+
+class TestAutopilotReliability(unittest.TestCase):
+    """Heartbeat, watchdog, ротация и doctor — «как часы»."""
+
+    def _sh(self, name):
+        with open(os.path.join(REPO_ROOT, "autopilot", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_heartbeat_written_by_optimizer(self):
+        self.assertIn("heartbeat()", self._sh("optimize.sh"))
+        self.assertIn('"$DIR/heartbeat"', self._sh("optimize.sh"))
+
+    def test_watchdog_restarts_on_stale_heartbeat(self):
+        wd = self._sh("watchdog.sh")
+        self.assertIn("STALE_SEC=600", wd)
+        self.assertIn("kickstart", wd)
+
+    def test_log_rotation_and_atomic_state(self):
+        sh = self._sh("optimize.sh")
+        self.assertIn("rotate_log", sh)
+        self.assertIn('"$STATE.tmp"', sh)
+
+    def test_doctor_and_watchdog_installed(self):
+        self.assertIn("doctor)", self._sh("ctl.sh"))
+        self.assertIn("watchdog.sh", self._sh("install.sh"))
+        self.assertIn(".watchdog", self._sh("install.sh"))
+
+    def test_metrics_history(self):
+        self.assertIn("metrics.jsonl", self._sh("optimize.sh"))
+
+    def test_dead_autoupdate_removed(self):
+        # Старый агент делал git pull публичного репо каждые 2 часа и запускал
+        # исходник: компрометация репозитория = исполнение кода.
+        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "autopilot", "autoupdate.sh")))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

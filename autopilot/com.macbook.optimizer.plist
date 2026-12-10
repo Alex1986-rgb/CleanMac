@@ -26,6 +26,11 @@
     <key>Nice</key>
     <integer>10</integer>
 
+    <!-- launchd не запустит новый прогон чаще, чем раз в 2 минуты, даже если
+         система тормошит агент: защита от шторма перезапусков. -->
+    <key>ThrottleInterval</key>
+    <integer>120</integer>
+
     <key>StandardOutPath</key>
     <string>__HOME__/mac-optimizer/optimizer.out.log</string>
 
