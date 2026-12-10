@@ -62,6 +62,18 @@ class TestProtection(unittest.TestCase):
         # защита не должна ломать обычную очистку реальных подпапок кэша
         self.assertFalse(cm.is_protected(os.path.join(HOME, "Library/Caches/App/file.bin")))
 
+    def test_outside_allowed_roots_is_protected(self):
+        # 10.12.26: раньше защищались только точные корни, и подпапка
+        # /Library/... или чужой домашний каталог считались удаляемыми.
+        for p in ("/Library/Preferences/x.plist", "/System/Library/CoreServices/x",
+                  "/usr/local/bin/tool", "/Users/someone-else/Documents/file",
+                  "/opt/homebrew/bin/brew"):
+            self.assertTrue(cm.is_protected(p), f"{p} должен быть защищён")
+
+    def test_applications_subpath_deletable(self):
+        # Деинсталлятор удаляет .app из /Applications — это должно работать.
+        self.assertFalse(cm.is_protected("/Applications/Nope.app"))
+
     def test_to_trash_broken_symlink(self):
         # Регрессия: битый симлинк (цель отсутствует) должен уезжать в Корзину.
         # Раньше to_trash() использовал os.path.exists (следует за ссылкой) и
@@ -2068,6 +2080,36 @@ class TestAutopilotThresholds(unittest.TestCase):
         self.assertIn("SWAP_WARN_PCT", sh)
 
 
+class TestAutoCleanSafety(unittest.TestCase):
+    """Автоматические потоки не должны трогать пользовательские данные."""
+
+    def test_user_data_categories_are_not_auto_safe(self):
+        # 10.12.26: «⚡️ Оптимизировать сейчас» и «Умная очистка» проходили
+        # ВСЕ категории и уносили в Корзину бэкапы iPhone, вложения Mail,
+        # образ VM Claude и Xcode Archives без единого вопроса.
+        for cid in ("iosbackup", "maildl", "claudevm", "xcode"):
+            self.assertIn(cid, cm.USER_DATA_CATS)
+            self.assertNotIn(cid, cm.AUTO_SAFE, f"{cid} не должен чиститься автоматически")
+
+    def test_auto_safe_ids_exist(self):
+        ids = {c[0] for c in cm.CATEGORIES}
+        for cid in cm.AUTO_SAFE:
+            self.assertIn(cid, ids, f"{cid} нет в CATEGORIES")
+
+    def test_auto_flows_filter_by_auto_safe(self):
+        # Три автоматических потока: magic-кнопка, «Умная очистка»,
+        # волшебная кнопка «Оптимизировать». В каждом должен быть фильтр.
+        with open(os.path.join(REPO_ROOT, "CleanMac.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertGreaterEqual(src.count("cid not in AUTO_SAFE"), 3)
+
+    def test_build_dmg_ships_autopilot(self):
+        # Релиз v2.56.0 собрался без autopilot/ — у пользователей Автопилот
+        # был «НЕДОСТУПЕН». Сборка должна класть папку в бандл.
+        with open(os.path.join(REPO_ROOT, "build_dmg.sh"), encoding="utf-8") as f:
+            self.assertIn('--add-data "$PWD/autopilot:autopilot"', f.read())
+
+
 class TestAutopilotDiskGuard(unittest.TestCase):
     """Страж диска: место кончалось молча, и мак тормозил при спокойной памяти."""
 
@@ -2087,7 +2129,9 @@ class TestAutopilotDiskGuard(unittest.TestCase):
         import subprocess
         script = ('log() { echo "LOG: $1" >> "$DIR/out"; }\n'
                   'notify() { echo "NOTIFY: $1" >> "$DIR/out"; }\n' + self._block())
-        env = dict(os.environ, DIR=opt_dir, DISK_WARN_MB=str(warn_mb))
+        # DISK_ACT_MB=0 отключает активную чистку: тесты не должны трогать
+        # настоящие кеши машины, они проверяют только уведомления.
+        env = dict(os.environ, DIR=opt_dir, DISK_WARN_MB=str(warn_mb), DISK_ACT_MB="0")
         subprocess.run(["bash", "-c", script], env=env, check=True)
         out = os.path.join(opt_dir, "out")
         if not os.path.exists(out):
@@ -2101,11 +2145,29 @@ class TestAutopilotDiskGuard(unittest.TestCase):
         sh = self._sh()
         self.assertLess(sh.index("disk_free_mb=$(df"), sh.index('[ "$peak" -eq 0 ] && exit 0'))
 
-    def test_guard_only_warns(self):
-        # Что переносить на внешний диск, решает человек: страж ничего не удаляет.
+    def test_guard_only_clears_rebuildable_caches(self):
+        # С 2.62.0 страж при <3 ГБ действует сам, но удаляет ТОЛЬКО кеши
+        # пакетных менеджеров и старые логи. Пользовательские файлы, Корзина
+        # и снимки Time Machine не трогаются — иначе это уже не автопилот.
         code = "\n".join(l for l in self._block().splitlines() if not l.lstrip().startswith("#"))
-        for bad in ("rm ", "rm -", "to_trash", "mv "):
+        for bad in ("rm -rf", "rm -f", "rm -r", "to_trash", "mv ", "Trash"):
             self.assertNotIn(bad, code)
+        for good in ("brew cleanup", "npm cache clean", "uv cache prune",
+                     "pip3 cache purge", "bun pm cache rm"):
+            self.assertIn(good, code)
+        # Выключатель и защита от наложения прогонов.
+        self.assertIn("disk_cleanup.off", code)
+        self.assertIn(".disk_cleanup.lock", code)
+        # Логи — единственное, что удаляется по find.
+        self.assertIn('find "$HOME/Library/Logs"', code)
+
+    def test_disk_cleanup_has_cooldown_and_uses_data_volume(self):
+        # brew cleanup идёт десятки секунд: без паузы страж молотил бы его
+        # каждую минуту. И место надо считать на Data, а не на корневом снимке.
+        code = self._block()
+        self.assertIn("DISK_ACT_COOLDOWN", code)
+        self.assertIn("DISK_ACT_MB", code)
+        self.assertIn("/System/Volumes/Data", code)
 
     def test_warns_when_low_and_then_stays_quiet(self):
         with tempfile.TemporaryDirectory() as d:

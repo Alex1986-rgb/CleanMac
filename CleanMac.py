@@ -7,7 +7,7 @@ KRYLAN · CleanMac — оптимизатор для macOS со «стеклян
 Дашборд с диаграммами, автопилот, очистка в Корзину, инструменты,
 проверка обновлений (GitHub) и Pro-каркас. Запуск: framework-python 3.12.
 """
-import os, time, shutil, hashlib, threading, queue, subprocess, collections, math, re, json, random, fcntl
+import os, time, shutil, hashlib, threading, queue, subprocess, collections, math, re, json, random, fcntl, tempfile
 import ctypes, ctypes.util
 import sys
 import urllib.request
@@ -73,7 +73,7 @@ from tkinter import messagebox, filedialog
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from krylan_core import human, ver_tuple, disk_advice, parse_brew_outdated, squarify  # noqa: E402
 
-VERSION = "2.61.0"
+VERSION = "2.63.0"
 BRAND   = "KRYLAN"
 SLOGAN  = "Дай устройству крылья"
 AUTHOR  = "Кырлан Александр Сергеевич"
@@ -251,6 +251,8 @@ TR = {
     "Отметьте, что очистить":"Check what to clean",
 
     # --- Автопилот ---
+    "Фоновый страж следит за памятью и диском: при пике чистит кэши и разгружает.":
+        "A background guard watches memory and disk: on a peak it clears caches and unloads.",
     "Фоновый страж следит за памятью и при пике сам чистит и разгружает.":
         "A background guard watches memory and cleans up on a peak by itself.",
     "Журнал автопилота:":"Autopilot log:",
@@ -258,6 +260,8 @@ TR = {
     "🔴 ОСТАНОВЛЕН":"🔴 STOPPED","Включить":"Enable","Выключить":"Disable",
     "  Разрешить автопилоту закрывать фоновые браузеры при пике памяти":
         "  Allow the autopilot to close background browsers on a memory peak",
+    "  Чистить восстанавливаемые кэши, когда на диске меньше 3 ГБ":
+        "  Clear rebuildable caches when the disk has less than 3 GB free",
     "⚡️ Оптимизировать сейчас":"⚡️ Optimize now",
     "🧊 Освободить место на диске":"🧊 Free up disk space",
     "↩️ Вернуть вкладки":"↩️ Restore tabs",
@@ -952,17 +956,30 @@ PROTECTED = {os.path.realpath(p) for p in (
     os.path.join(HOME, "Library/Caches"), os.path.join(HOME, "Library/Application Support"),
 )}
 
+# Удалять можно только внутри этих корней. Всё остальное (системные каталоги,
+# /Library, чужие домашние папки, любые тома) считается защищённым — даже если
+# путь по ошибке попал в сканер.
+ALLOWED_DELETE_ROOTS = tuple(os.path.realpath(p) for p in (
+    HOME, "/Applications", "/Users/Shared", tempfile.gettempdir(), "/tmp"))
+
 def is_protected(path):
     """True, если путь — защищённый корень (его удалять нельзя; подпапки внутри — можно).
 
     Дополнительно (защита от ошибки): считаем «защищённым» любой пустой/относительный
     путь. Пустая строка или "." раскрываются через realpath в текущий рабочий каталог,
     а относительный путь — в произвольное место под ним; такие пути НИКОГДА не должны
-    попадать под удаление. Удалять можно только явные абсолютные пути вне корней."""
+    попадать под удаление. Удалять можно только явные абсолютные пути внутри
+    ALLOWED_DELETE_ROOTS: ошибка пути в скане не должна уводить в Корзину /System,
+    /Library или чужой домашний каталог."""
     if not path or not os.path.isabs(path):
         return True
     rp = os.path.realpath(path)
-    return rp in PROTECTED or rp == os.path.realpath(HOME) or len(rp.strip("/").split("/")) < 2
+    if rp in PROTECTED or rp == os.path.realpath(HOME) or len(rp.strip("/").split("/")) < 2:
+        return True
+    for root in ALLOWED_DELETE_ROOTS:
+        if rp == root or rp.startswith(root + os.sep):
+            return False
+    return True
 
 def to_trash(path):
     # lexists, а не exists: битый симлинк (цель отсутствует) тоже нужно уметь убрать
@@ -1597,7 +1614,14 @@ def chromium_caches(*app_support_rel):
     for rel in app_support_rel:
         root = os.path.join(HOME, "Library/Application Support", rel)
         if not os.path.isdir(root): continue
-        for prof in sorted(os.listdir(root)):
+        # Без Full Disk Access macOS кидает PermissionError уже на listdir, и
+        # приложение падало на старте целиком (10.12.26: Chrome закрыт TCC).
+        # Пустее список профилей — просто нечего очищать, остальное работает.
+        try:
+            profiles = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for prof in profiles:
             if prof != "Default" and not prof.startswith("Profile "): continue
             p = os.path.join(root, prof)
             if not os.path.isdir(p): continue
@@ -1640,6 +1664,15 @@ CATEGORIES = [
     ("claudevm", "Образ VM-песочницы Claude (vm_bundles)",
         [os.path.join(HOME,"Library/Application Support/Claude/vm_bundles")], None, "whole"),
 ]
+
+# Категории, которые автоматические потоки («Умная очистка», «⚡️ Оптимизировать
+# сейчас», шаг «кэши» волшебной кнопки) трогают без участия человека. Бэкапы
+# iPhone, вложения Почты, образ VM Claude и Xcode Archives — пользовательские
+# данные: их можно выбрать только вручную в «Очистке», где видно путь.
+AUTO_SAFE = {"user_caches", "safari", "chrome", "edge", "yandex",
+             "updaters", "logs", "crash", "ql", "devcache"}
+USER_DATA_CATS = {"iosbackup", "maildl", "claudevm", "xcode"}
+CAT_TITLES = {cid: title for cid, title, _p, _s, _m in CATEGORIES}
 
 # ---------- приватность ----------
 PRIVACY_ITEMS = [
@@ -2347,14 +2380,20 @@ class CleanMac(tk.Tk):
         self._spawn(self._smart_w)
 
     def _smart_w(self):
+        # Автоматическая очистка — только безопасные кэши. Резервные копии
+        # iPhone, вложения Mail, образ VM и Xcode Archives сюда не попадают:
+        # одно подтверждение не должно уносить пользовательские данные.
         found={}; total=0
         for cid,title,paths,skip,mode in CATEGORIES:
+            if cid not in AUTO_SAFE: continue
             if skip and app_running(skip): continue
             items,ct=[],0
             for p in paths:
                 if not os.path.exists(p): continue
                 if mode=="subitems" and os.path.isdir(p):
-                    for nm in os.listdir(p):
+                    try: names=os.listdir(p)
+                    except OSError: continue   # нет Full Disk Access — пропускаем путь
+                    for nm in names:
                         fp=os.path.join(p,nm)
                         if os.path.islink(fp): continue   # не трогаем симлинки пользователя
                         s=path_size(fp); ct+=s; items.append((fp,s))
@@ -2391,7 +2430,7 @@ class CleanMac(tk.Tk):
     def show_autopilot(self):
         tk.Label(self.main, text=L("Автопилот"), bg=BG0, fg=TEXT, font=("SF Pro Display",28,"bold")
                  ).pack(anchor="w", padx=24, pady=(16,2))
-        tk.Label(self.main, text=L("Фоновый страж следит за памятью и при пике сам чистит и разгружает."),
+        tk.Label(self.main, text=L("Фоновый страж следит за памятью и диском: при пике чистит кэши и разгружает."),
                  bg=BG0, fg=MUTED, font=("SF Pro Text",11)).pack(anchor="w", padx=24, pady=(0,14))
         card=tk.Frame(self.main, bg=GLASS); card.pack(fill="x", padx=24, pady=6)
         self.ap_state=tk.Label(card, text="…", bg=GLASS, fg=TEXT, font=("SF Pro Display",16,"bold"))
@@ -2408,6 +2447,14 @@ class CleanMac(tk.Tk):
         self.ap_close_var=tk.BooleanVar(value=os.path.exists(os.path.join(OPT,"close_browsers.on")))
         tk.Checkbutton(opt, text=L("  Разрешить автопилоту закрывать фоновые браузеры при пике памяти"),
                        variable=self.ap_close_var, command=self._toggle_close_browsers,
+                       bg=BG0, fg=TEXT, selectcolor=GLASS, activebackground=BG0, activeforeground=TEXT,
+                       font=("SF Pro Text",11), anchor="w").pack(side="left")
+        # Чистка кешей при заполненном диске. По умолчанию ВКЛ: удаляются только
+        # восстановимые кэши пакетных менеджеров и старые логи — не файлы человека.
+        opt2=tk.Frame(self.main, bg=BG0); opt2.pack(fill="x", padx=24, pady=(2,0))
+        self.ap_disk_var=tk.BooleanVar(value=not os.path.exists(os.path.join(OPT,"disk_cleanup.off")))
+        tk.Checkbutton(opt2, text=L("  Чистить восстанавливаемые кэши, когда на диске меньше 3 ГБ"),
+                       variable=self.ap_disk_var, command=self._toggle_disk_cleanup,
                        bg=BG0, fg=TEXT, selectcolor=GLASS, activebackground=BG0, activeforeground=TEXT,
                        font=("SF Pro Text",11), anchor="w").pack(side="left")
         tk.Label(self.main, text="По умолчанию выключено: автопилот чистит кэши и разгружает память, "
@@ -2522,11 +2569,15 @@ class CleanMac(tk.Tk):
     def _optimize_worker(self):
         freed=0
         for cid,_,paths,skip,mode in CATEGORIES:
-            if cid=="user_caches": continue
+            # Только безопасные кэши: «Оптимизировать сейчас» идёт без
+            # подтверждения и не может трогать бэкапы/архивы/вложения.
+            if cid not in AUTO_SAFE or cid=="user_caches": continue
             if skip and app_running(skip): continue
             for p in paths:
                 if mode=="subitems" and os.path.isdir(p):
-                    for nm in os.listdir(p):
+                    try: names=os.listdir(p)
+                    except OSError: continue
+                    for nm in names:
                         fp=os.path.join(p,nm)
                         if os.path.islink(fp): continue   # не трогаем симлинки пользователя
                         s=path_size(fp)
@@ -2628,6 +2679,15 @@ class CleanMac(tk.Tk):
         return {"ok": True, "note": note, "closed": closed}
 
     def _optimize_all_w(self):
+        # Флаг «идёт оптимизация» обязан сбрасываться даже при падении: раньше
+        # исключение в теле оставляло _optimizing=True навсегда, и кнопка
+        # «Оптимизировать» молча переставала работать до перезапуска.
+        try:
+            self._optimize_all_body()
+        finally:
+            self._optimizing = False
+
+    def _optimize_all_body(self):
         steps = optimize_plan(); n = len(steps); done = []; skipped = []; freed = 0
         # Замер памяти до/после. Кнопка молчала про память, хотя боль именно в
         # ней: человек видел «✨ Готово — Mac оптимизирован», открывал Монитор
@@ -2639,13 +2699,20 @@ class CleanMac(tk.Tk):
             try:
                 if key == "caches":
                     got = 0
-                    # кэши и логи приложений → Корзина; кэш браузера — только если закрыт
+                    # кэши и логи приложений → Корзина; кэш браузера — только если закрыт.
+                    # Пользовательские данные (бэкапы iPhone, Archives, вложения) сюда
+                    # не входят: волшебная кнопка без подтверждения их не трогает.
                     for cid,_,paths,skip,mode in CATEGORIES:
+                        if cid not in AUTO_SAFE: continue
                         if skip and app_running(skip): continue
                         for p in paths:
                             if not os.path.exists(p): continue
                             if mode == "subitems" and os.path.isdir(p):
-                                for nm in os.listdir(p):
+                                try: names = os.listdir(p)
+                                except OSError:
+                                    skipped.append(f"нет доступа (Full Disk Access): {p}")
+                                    continue
+                                for nm in names:
                                     fp = os.path.join(p, nm)
                                     if os.path.islink(fp): continue   # не трогаем симлинки пользователя
                                     s = path_size(fp)
@@ -2727,15 +2794,16 @@ class CleanMac(tk.Tk):
                     # Информационный шаг: на macOS TRIM для SSD включён системой автоматически.
                     # Дефрагментация APFS/SSD НЕ нужна и вредна — ничего не делаем.
                     done.append("💽 SSD обслуживается системой (TRIM авто) — действий не требуется")
-            except Exception:
-                pass  # один сбойный шаг не должен валить всю оптимизацию
+            except Exception as e:
+                # Один сбойный шаг не валит оптимизацию, но и не прячется:
+                # человек должен видеть, что именно не сработало.
+                skipped.append(f"{label}: {e}")
 
         # ----- скан (БЕЗ удаления): дубли / крупные файлы / старые загрузки -----
         self._opt_progress(n, n, "🔎 Сканирую дубли, крупные файлы, старые загрузки…")
         review = self._optimize_scan_review()
 
         record_cleanup(freed, "magic")
-        self._optimizing = False
         mem_after = {"swap": stat_swap()[0], "ram": stat_mem()}
         self.q.put(("optimized_all", {"freed": freed, "steps": done,
                                        "skipped": skipped, "review": review,
@@ -2904,6 +2972,18 @@ class CleanMac(tk.Tk):
         except Exception as e:
             messagebox.showwarning("CleanMac", f"Не удалось сохранить настройку: {e}")
 
+    def _toggle_disk_cleanup(self):
+        """Флаг-выключатель для optimize.sh: файл disk_cleanup.off запрещает чистку."""
+        flag=os.path.join(OPT,"disk_cleanup.off")
+        try:
+            if self.ap_disk_var.get():
+                if os.path.exists(flag):
+                    os.remove(flag)
+            else:
+                os.makedirs(OPT, exist_ok=True); open(flag,"w").write("off")
+        except Exception as e:
+            messagebox.showwarning("CleanMac", f"Не удалось сохранить настройку: {e}")
+
     def _free_purgeable(self):
         """Безопасное освобождение места: удаление локальных снимков Time Machine (APFS).
         Это реальный аналог 'очистки' без вреда — в отличие от дефрагментации SSD."""
@@ -2937,9 +3017,15 @@ class CleanMac(tk.Tk):
         self.cat_vars={}; self.cat_size_lbl={}
         for cid,title,paths,skip,mode in CATEGORIES:
             r=tk.Frame(wrap, bg=GLASS); r.pack(fill="x", padx=14, pady=6)
-            var=tk.BooleanVar(value=(cid!="user_caches")); self.cat_vars[cid]=var
+            # По умолчанию отмечены только безопасные кэши. Бэкапы iPhone,
+            # вложения Почты, образ VM и Archives — данные человека: их
+            # включает он сам, осознанно.
+            var=tk.BooleanVar(value=(cid in AUTO_SAFE and cid!="user_caches")); self.cat_vars[cid]=var
             tk.Checkbutton(r, text="  "+title, variable=var, bg=GLASS, fg=TEXT, selectcolor=BG0,
                            activebackground=GLASS, activeforeground=TEXT, font=("SF Pro Text",12), anchor="w").pack(side="left")
+            if cid in USER_DATA_CATS:
+                tk.Label(r, text="(ваши данные — вручную)", bg=GLASS, fg=YELLOW,
+                         font=("SF Pro Text",9)).pack(side="left", padx=6)
             if skip: tk.Label(r, text=f"(если {skip} закрыт)", bg=GLASS, fg=MUTED, font=("SF Pro Text",9)).pack(side="left", padx=6)
             sl=tk.Label(r, text="—", bg=GLASS, fg=GREEN, font=("SF Pro Text",11,"bold")); sl.pack(side="right"); self.cat_size_lbl[cid]=sl
         bar=tk.Frame(self.main, bg=BG0); bar.pack(fill="x", padx=24, pady=(4,16))
@@ -2965,22 +3051,39 @@ class CleanMac(tk.Tk):
             if cid not in sel: self.q.put(("catsize",cid,None)); continue
             if skip and app_running(skip): self.q.put(("catsize",cid,"skip")); continue
             items,ct=[],0
+            denied=False
             for p in paths:
                 if not os.path.exists(p): continue
                 if mode=="subitems" and os.path.isdir(p):
-                    for nm in os.listdir(p):
+                    try: names=os.listdir(p)
+                    except OSError:
+                        denied=True   # нет Full Disk Access — путь пропущен, не роняем скан
+                        continue
+                    for nm in names:
                         fp=os.path.join(p,nm)
                         if os.path.islink(fp): continue   # не трогаем симлинки пользователя
                         s=path_size(fp); ct+=s; items.append((fp,s))
                 else: s=path_size(p); ct+=s; items.append((p,s))
-            self.found[cid]=items; total+=ct; self.q.put(("catsize",cid,ct))
+            self.found[cid]=items; total+=ct
+            self.q.put(("catsize",cid,"denied" if denied and not ct else ct))
         self.q.put(("total",total,None))
 
     def run_clean(self):
         sel=[c for c in self.cat_vars if self.cat_vars[c].get()]
         if not sel: messagebox.showinfo("CleanMac","Не выбрана категория."); return
         if not self.found: messagebox.showinfo("CleanMac","Сначала «Анализ»."); return
-        if not messagebox.askyesno("Подтверждение","Переместить найденное в Корзину?"): return
+        # В диалоге — что именно уйдёт и сколько. Раньше было одно сухое
+        # «Переместить найденное?», и бэкапы iPhone уходили вместе с кэшами.
+        lines=[]; risky=[]
+        for cid in sel:
+            size=sum(s for _fp,s in self.found.get(cid,[]))
+            lines.append(f"• {CAT_TITLES.get(cid,cid)} — {human(size)}")
+            if cid in USER_DATA_CATS: risky.append(CAT_TITLES.get(cid,cid))
+        msg="Переместить в Корзину:\n\n" + "\n".join(lines)
+        if risky:
+            msg += ("\n\n⚠️ Отмечены ваши данные, а не кэш:\n— " + "\n— ".join(risky) +
+                    "\nВернуть можно из Корзины, пока она не очищена.")
+        if not messagebox.askyesno("Подтверждение", msg + "\n\nПродолжить?"): return
         self.total_lbl.configure(text=L("Очищаю…")); self._spawn(self._clean_worker, sel)
 
     def _clean_worker(self, sel):
@@ -4481,7 +4584,12 @@ class CleanMac(tk.Tk):
                     self._render_advice()
                 elif kind=="catsize":
                     lbl=self.cat_size_lbl.get(a)
-                    if lbl: lbl.configure(text=("—" if a is None else "пропуск" if b=="skip" else ("—" if b is None else human(b))))
+                    if lbl:
+                        if b=="skip": txt="пропуск"
+                        elif b=="denied": txt="нет доступа"
+                        elif b is None: txt="—"
+                        else: txt=human(b)
+                        lbl.configure(text=txt)
                 elif kind=="total": self.total_lbl.configure(text=f"Найдено: {human(a)}")
                 elif kind=="cleaned":
                     record_cleanup(a, "clean")

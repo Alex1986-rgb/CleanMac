@@ -9,6 +9,7 @@ icon_1024.png
 # Сборки
 build/
 dist/
+.scratchpad/
 *.dmg
 *.apk
 *.aab

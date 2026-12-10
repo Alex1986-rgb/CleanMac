@@ -23,7 +23,12 @@ jobs:
 
       - name: Тесты на системном python (3.9 из Command Line Tools)
         # Ровно то, чем приложение запускается у пользователя без python.org.
+        # HOME изолируем: импорт CleanMac обходит ~/Library, а на раннере TCC
+        # может отдать PermissionError и уронить весь прогон не по делу.
+        env:
+          HOME: ${{ runner.temp }}/home
         run: |
+          mkdir -p "$HOME"
           /usr/bin/python3 -V
           /usr/bin/python3 tests/test_cleanmac.py
 
@@ -32,7 +37,10 @@ jobs:
           python-version: "3.12"
 
       - name: Тесты на Python 3.12
+        env:
+          HOME: ${{ runner.temp }}/home
         run: |
+          mkdir -p "$HOME"
           python3 -V
           python3 tests/test_cleanmac.py
 
@@ -77,3 +85,6 @@ jobs:
           echo "VERSION=$FILE  CleanMac.py=$CODE"
           test "$FILE" = "$CODE" || { echo "::error::версии разошлись"; exit 1; }
           grep -q "^## \[$FILE\]" CHANGELOG.md || { echo "::error::нет записи [$FILE] в CHANGELOG.md"; exit 1; }
+          # v2.56.0 уехал без autopilot/: build_dmg.sh собирал бандл без --add-data.
+          grep -q 'add-data "$PWD/autopilot:autopilot"' build_dmg.sh \
+            || { echo "::error::build_dmg.sh собирает DMG без autopilot"; exit 1; }

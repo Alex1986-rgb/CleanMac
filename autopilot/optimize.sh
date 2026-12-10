@@ -103,12 +103,72 @@ fi
 # Тормоза бывают не только от памяти. Дважды (23.08 и 18.09.26) внутренний диск
 # заполнялся под ноль: macOS не может вырастить swap, кэши не пишутся, git копит
 # брошенные tmp_pack. Автопилот за диском не следил, и место кончалось молча.
-# Здесь только предупреждение — что переносить на внешний диск, решает человек.
+# 10.12.26 повторилось: свободно 237 МБ, а страж лишь предупредил. Теперь ниже
+# порога ACT (3 ГБ) он действует сам и удаляет ВОССТАНОВИМЫЕ кеши пакетных
+# менеджеров и старые логи. Пользовательские файлы, Корзина и снимки Time
+# Machine не трогаются — что переносить, по-прежнему решает человек.
 # Проверка до выхода по «нет пика»: диск кончается и при спокойной памяти.
 DISK_WARN_MB=${DISK_WARN_MB:-5120}  # меньше 5 ГБ свободно — предупреждаем
+DISK_ACT_MB=${DISK_ACT_MB:-5120}    # меньше 5 ГБ — чистим кеши сами
 DISK_NAG_SEC=21600                  # не чаще раза в 6 часов
-disk_free_mb=$(df -m / 2>/dev/null | awk 'NR==2{print $4}')
-if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_WARN_MB" ] 2>/dev/null; then
+DISK_ACT_COOLDOWN=21600             # чистка диска — тоже не чаще раза в 6 часов
+DISK_FAIL_COOLDOWN=1800             # чистка упала — повторим через 30 минут
+
+# Таймаут для внешних команд. Без него зависший brew cleanup блокирует
+# launchd-прогон навсегда, и страж слепнет до ручного вмешательства.
+cap() { local t=$1; shift; /usr/bin/perl -e 'alarm shift; exec @ARGV' "$t" "$@" 2>/dev/null; }
+# df на / показывает корневой снимок системы; реальное место живёт на Data.
+disk_path=/System/Volumes/Data
+[ -d "$disk_path" ] || disk_path=/
+disk_free_mb=$(df -m "$disk_path" 2>/dev/null | awk 'NR==2{print $4}')
+
+# Замок от наложения прогонов (brew cleanup идёт десятки секунд). Просроченный
+# замок снимаем сами, иначе один зависший прогон заблокировал бы страж навсегда.
+# Снимает замок ТОЛЬКО тот прогон, который его взял: раньше любой запуск
+# (включая ручной ctl.sh) снимал замок у активной чистки.
+if [ -d "$DIR/.disk_cleanup.lock" ]; then
+  find "$DIR/.disk_cleanup.lock" -maxdepth 0 -mmin +20 -exec rmdir {} \; 2>/dev/null
+fi
+disk_cleaned=0
+if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_ACT_MB" ] 2>/dev/null \
+   && [ ! -f "$DIR/disk_cleanup.off" ] && mkdir "$DIR/.disk_cleanup.lock" 2>/dev/null; then
+  last_act=0; last_fail=0
+  [ -f "$DIR/.last_disk_action" ] && read -r last_act < "$DIR/.last_disk_action"
+  [ -f "$DIR/.last_disk_fail" ] && read -r last_fail < "$DIR/.last_disk_fail"
+  now=$(date +%s)
+  if [ $(( now - ${last_act:-0} )) -ge "$DISK_ACT_COOLDOWN" ] \
+     && [ $(( now - ${last_fail:-0} )) -ge "$DISK_FAIL_COOLDOWN" ]; then
+    log "💾 Диск: ${disk_free_mb}M < ${DISK_ACT_MB}M — чищу восстанавливаемые кеши"
+    okall=1
+    # Кулдаун пишется ПОСЛЕ чистки: упавшая команда не должна усыплять страж на 6 часов.
+    if command -v brew >/dev/null 2>&1; then cap 120 brew cleanup -s >/dev/null 2>&1 || okall=0; fi
+    if command -v npm  >/dev/null 2>&1; then cap 60 npm cache clean --force >/dev/null 2>&1 || okall=0; fi
+    if command -v bun  >/dev/null 2>&1; then cap 60 bun pm cache rm >/dev/null 2>&1 || okall=0; fi
+    if command -v uv   >/dev/null 2>&1; then cap 60 uv cache prune >/dev/null 2>&1 || okall=0; fi
+    if command -v pip3 >/dev/null 2>&1; then cap 60 pip3 cache purge >/dev/null 2>&1 || okall=0; fi
+    find "$HOME/Library/Logs" -type f -mtime +14 -delete 2>/dev/null
+    sync
+    sleep 2
+    disk_after_mb=$(df -m "$disk_path" 2>/dev/null | awk 'NR==2{print $4}')
+    freed=$(( ${disk_after_mb:-$disk_free_mb} - disk_free_mb ))
+    [ "$freed" -lt 0 ] && freed=0
+    if [ "$freed" -gt 0 ] || [ "$okall" -eq 1 ]; then
+      date +%s > "$DIR/.last_disk_action"
+      # Успех снимает короткий кулдаун отказа (0 = «давно не падало»).
+      echo 0 > "$DIR/.last_disk_fail"
+    else
+      date +%s > "$DIR/.last_disk_fail"
+      log "💾 Чистка кешей завершилась с ошибкой — повтор через 30 минут"
+    fi
+    log "💾 Освобождено ~${freed}M кешей, свободно ${disk_after_mb:-?}M"
+    notify "Мало места на диске" "Освободил ~${freed} МБ кешей. Свободно ${disk_after_mb:-?} МБ."
+    disk_cleaned=1
+  fi
+  rmdir "$DIR/.disk_cleanup.lock" 2>/dev/null
+fi
+
+if [ -n "$disk_free_mb" ] && [ "$disk_free_mb" -lt "$DISK_WARN_MB" ] 2>/dev/null \
+   && [ "$disk_cleaned" -eq 0 ]; then
   last_disk=0
   [ -f "$DIR/.last_disk_warn" ] && read -r last_disk < "$DIR/.last_disk_warn"
   if [ $(( $(date +%s) - ${last_disk:-0} )) -ge "$DISK_NAG_SEC" ]; then

@@ -36,9 +36,20 @@ if [ "$HAVE_PI" = 1 ]; then
   # psutil исключаем намеренно: его .so одной архитектуры ломает universal2.
   # В CleanMac.py psutil нужен ТОЛЬКО для скорости сети, а там есть резерв
   # через `netstat -ib` — поэтому в бандле сеть работает и без psutil.
+  # --add-data autopilot обязателен: без него в скачанном DMG нет папки
+  # autopilot/, и Автопилот у пользователя навсегда «НЕДОСТУПЕН».
   "$PY" -m PyInstaller --windowed --name "$NAME" --icon CleanMac.icns \
         --target-arch universal2 --exclude-module psutil \
-        --osx-bundle-identifier com.macbook.cleanmac --noconfirm CleanMac.py
+        --add-data "$PWD/autopilot:autopilot" \
+        --osx-bundle-identifier ru.krylan.cleanmac --noconfirm CleanMac.py
+
+  # Smoke-тест сборки: автопилот должен лежать внутри бандла, иначе релиз
+  # уедет без него, как v2.56.0.
+  if ! find "dist/$NAME.app/Contents" -path '*autopilot/install.sh' | grep -q .; then
+    echo "❌ В бандле нет autopilot/install.sh — релиз без Автопилота" >&2
+    exit 1
+  fi
+  echo "▶ Автопилот внутри бандла: да"
 
   # PyInstaller не знает про наш VERSION и ставит в Info.plist 0.0.0 —
   # из-за этого в «О программе» и в Finder висела версия 0.0.0.
