@@ -73,7 +73,7 @@ from tkinter import messagebox, filedialog
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from krylan_core import human, ver_tuple, disk_advice, parse_brew_outdated, squarify  # noqa: E402
 
-VERSION = "2.64.1"
+VERSION = "2.65.0"
 BRAND   = "KRYLAN"
 SLOGAN  = "Дай устройству крылья"
 AUTHOR  = "Кырлан Александр Сергеевич"
@@ -263,6 +263,9 @@ TR = {
     "  Чистить восстанавливаемые кэши, когда на диске меньше 3 ГБ":
         "  Clear rebuildable caches when the disk has less than 3 GB free",
     "Сканирование отменено":"Scan cancelled",
+    "⚠️ Нет полного доступа к диску — часть кэшей не видна. Включите доступ для CleanMac.":
+        "⚠️ No Full Disk Access — some caches are hidden. Grant access to CleanMac.",
+    "Открыть настройки":"Open Settings",
     "⚡️ Оптимизировать сейчас":"⚡️ Optimize now",
     "🧊 Освободить место на диске":"🧊 Free up disk space",
     "↩️ Вернуть вкладки":"↩️ Restore tabs",
@@ -960,6 +963,26 @@ def dir_tree(path, depth=2, min_frac=0.01, total=None, top_n=12):
 
 def app_running(name):
     return name.lower() in run(["/bin/ps", "-axo", "comm"]).lower()
+
+def has_full_disk_access():
+    """Есть ли Full Disk Access: TCC закрывает чужие кэши и контейнеры.
+
+    Проверяем реальные пути, а не настройки: если каталог не читается из-за
+    TCC, скан молча покажет «чистить нечего» — это хуже честного «нет доступа».
+    True, если проверить нечего (пути отсутствуют)."""
+    for p in (os.path.join(HOME, "Library/Application Support/Google/Chrome"),
+              os.path.join(HOME, "Library/Containers/com.apple.mail")):
+        if not os.path.isdir(p): continue
+        try:
+            os.listdir(p); return True
+        except OSError:
+            return False
+    return True
+
+def open_privacy_settings():
+    """Открыть Privacy & Security → Full Disk Access в Системных настройках."""
+    subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                   capture_output=True)
 
 # Пути, которые НИКОГДА нельзя перемещать в Корзину (защита от ошибки).
 PROTECTED = {os.path.realpath(p) for p in (
@@ -2419,6 +2442,7 @@ class CleanMac(tk.Tk):
                  ).pack(anchor="w", padx=24, pady=(16,2))
         tk.Label(self.main, text=L("Один проход по всем безопасным категориям. Всё уходит в Корзину."),
                  bg=BG0, fg=MUTED, font=("SF Pro Text",11)).pack(anchor="w", padx=24, pady=(0,10))
+        self._perm_banner()
         top=tk.Frame(self.main, bg=GLASS); top.pack(fill="x", padx=24, pady=6)
         self.smart_big=tk.Label(top, text=L("Сканирую…"), bg=GLASS, fg=GREEN, font=("SF Pro Display",30,"bold"))
         self.smart_big.pack(side="left", padx=20, pady=16)
@@ -3078,6 +3102,7 @@ class CleanMac(tk.Tk):
                  ).pack(anchor="w", padx=24, pady=(16,2))
         tk.Label(self.main, text=L("«Анализ» посчитает объём, «Очистить» переместит в Корзину."),
                  bg=BG0, fg=MUTED, font=("SF Pro Text",11)).pack(anchor="w", padx=24, pady=(0,12))
+        self._perm_banner()
         wrap=tk.Frame(self.main, bg=GLASS); wrap.pack(fill="both", expand=True, padx=24, pady=(0,10))
         self.cat_vars={}; self.cat_size_lbl={}
         for cid,title,paths,skip,mode in CATEGORIES:
@@ -3100,6 +3125,16 @@ class CleanMac(tk.Tk):
 
     def _btn(self, parent, text, color, cmd):
         return RoundedButton(parent, text, color, cmd)
+
+    def _perm_banner(self):
+        """Честный баннер, если macOS закрыла чужие кэши через TCC."""
+        try: ok = has_full_disk_access()
+        except Exception: ok = True
+        if ok: return
+        f=tk.Frame(self.main, bg=GLASS); f.pack(fill="x", padx=24, pady=(0,4))
+        tk.Label(f, text=L("⚠️ Нет полного доступа к диску — часть кэшей не видна. Включите доступ для CleanMac."),
+                 bg=GLASS, fg=YELLOW, font=("SF Pro Text",11), justify="left").pack(side="left", padx=12, pady=8)
+        self._btn(f, L("Открыть настройки"), YELLOW, open_privacy_settings).pack(side="right", padx=12, pady=6)
 
     def run_analyze(self):
         self.total_lbl.configure(text=L("Анализирую…"))

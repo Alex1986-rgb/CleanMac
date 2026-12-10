@@ -2260,6 +2260,14 @@ class TestAutopilotReliability(unittest.TestCase):
     def test_metrics_history(self):
         self.assertIn("metrics.jsonl", self._sh("optimize.sh"))
 
+    def test_fda_banner_present(self):
+        # Без Full Disk Access скан молча показывает «чистить нечего».
+        with open(os.path.join(REPO_ROOT, "CleanMac.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("has_full_disk_access", src)
+        self.assertIn("open_privacy_settings", src)
+        self.assertIn("self._perm_banner()", src)
+
     def test_dead_autoupdate_removed(self):
         # Старый агент делал git pull публичного репо каждые 2 часа и запускал
         # исходник: компрометация репозитория = исполнение кода.
