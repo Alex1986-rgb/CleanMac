@@ -1,10 +1,14 @@
 cask "cleanmac" do
   # Версия = последний ОПУБЛИКОВАННЫЙ релиз с .dmg (а не версия исходников).
   # Обновляется при каждом релизе: bump version + sha256 от собранного DMG.
-  version "2.54.0"
-  sha256 "2d22558a07bb1205cfc0a0d9a19f0fed1d4ed00e4879ebee37314213b03b2c28"
+  version "2.63.0"
+  sha256 "623947f43fc536bc064287ab93cbc8c8f806f3f0313327b9acc2c442c8db1b29"
 
   url "https://github.com/Alex1986-rgb/CleanMac/releases/download/v#{version}/CleanMac.dmg"
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
   name "CleanMac"
   desc "Mac optimizer: dashboard, smart cleanup, autopilot, privacy and protection"
   homepage "https://github.com/Alex1986-rgb/CleanMac"
@@ -42,5 +46,6 @@ cask "cleanmac" do
     "~/Library/LaunchAgents/com.macbook.optimizer.plist",
     "~/Library/LaunchAgents/com.krylan.autoupdate.plist",
     "~/Library/Saved Application State/com.macbook.cleanmac.savedState",
+    "~/Library/Saved Application State/ru.krylan.cleanmac.savedState",
   ]
 end
