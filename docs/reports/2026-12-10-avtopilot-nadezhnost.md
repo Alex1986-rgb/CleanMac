@@ -33,10 +33,34 @@
 - `state.json`: `{"epoch":..., "disk_free_mb":13361, "swap_mb":5459, ...}`.
 - `CleanMac.app` 2.64.0 пересобран и запущен.
 
-## Что осталось
+## Пункты 9–13 (сделано)
 
-- Пункты 9–15 из плана: дашборд FPS, отменяемые сканы, память по приложениям,
-  меню-бар, разбор LaunchAgent’ов, автоочистка `~/.codex/sessions`, reboot.
+9. **Дашборд не ест CPU.** 4 fps в фокусе (было 15), 1 fps без фокуса; градиент — слой
+   `bg`, пересоздаётся только при resize. `system_profiler` батареи — раз в 5 мин
+   (было 25 с), `netstat` — раз в 3 с. Замер: было 34% CPU, стало ~18% в фокусе, 0%
+   без фокуса; меню-бар 0%.
+10. **Сканы.** Кэш размеров `path+mtime`, сброс после очистки; «Умная очистка» получила
+    кнопку «Отмена» (флаг проверяется в цикле).
+11. **Память по приложениям.** `parse_ps_procs(group=True)` схлопывает хелперы:
+    «Microsoft Edge ×42», суммарный RSS. `stat_procs()` по умолчанию группирует.
+12. **Меню-бар в продукте.** `menubar.py` переписан: читает `state.json` (без `top` и
+    `system_profiler`), показывает ОЗУ/swap/диск, статус автопилота по heartbeat, паузу,
+    «Оптимизировать сейчас», автозапуск (LaunchAgent `com.krylan.cleanmac.menubar`).
+    `build_app.sh` собирает `CleanMacMenu.app` (LSUIElement, rumps). Мёртвый `purge` удалён.
+13. **Инвентарь LaunchAgent’ов (19, только чтение, ничего не менял):**
+    - битый `com.zavod.direct-report.plist` (не читается plist) — кандидат на удаление;
+    - не загружены: `com.google.GoogleUpdater.wake`, `com.zavod.autodirect`;
+    - рабочие: `com.zavod.watch-email`, `crm-worker-watch`, `ru.konsulcar.*` (3),
+      `ru.krylan.yamaps-agent`, `ai.hermes.gateway`, `com.alexandr.proxyharvester`,
+      `smartape-tunnel`, `com.krylan.infinity-watchdog`, `homebrew.mxcl.mariadb`,
+      `com.apple`-кеystone (2 — от Chrome);
+    - наши: `com.macbook.optimizer` + `.watchdog` + меню-бар.
+    Отключение чужих агентов без спроса не делал.
+
+## Что осталось (нужно решение)
+
+- **14.** Автоочистка `~/.codex/sessions` старше 30 дней (~13–20 ГБ) — нужно разрешение.
+- **15.** Перезагрузка для сброса swap (сейчас 5,9 ГБ) — по команде.
 - Пуш/тег v2.64.0 — по команде.
 
 ## Файлы

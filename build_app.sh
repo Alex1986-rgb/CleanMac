@@ -45,5 +45,33 @@ rm -rf "$APP"
 cp -R "$BUILT" "$APP"
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
+# ---------- меню-бар ----------
+# Отдельный LSUIElement-бандл (rumps): в строке меню видно ОЗУ/swap/диск,
+# пауза автопилота и «Оптимизировать сейчас» без открытия окна.
+MENU_APP="$HOME/Applications/CleanMacMenu.app"
+if uv pip install --python "$VENV/bin/python" -q rumps 2>/dev/null; then
+  "$VENV/bin/pyinstaller" --noconfirm --windowed --name CleanMacMenu \
+    --icon "$SRC/CleanMac.icns" --osx-bundle-identifier ru.krylan.cleanmac.menubar \
+    --distpath "$SRC/.scratchpad/dist" --workpath "$SRC/.scratchpad/build" \
+    --specpath "$SRC/.scratchpad" "$SRC/menubar.py" >/dev/null
+  MENU_BUILT="$SRC/.scratchpad/dist/CleanMacMenu.app"
+  PL="$MENU_BUILT/Contents/Info.plist"
+  $PB -c "Add :LSUIElement bool true" "$PL" 2>/dev/null \
+    || $PB -c "Set :LSUIElement true" "$PL"
+  $PB -c "Set :CFBundleDisplayName KRYLAN Menu" "$PL" 2>/dev/null \
+    || $PB -c "Add :CFBundleDisplayName string KRYLAN Menu" "$PL"
+  $PB -c "Set :CFBundleShortVersionString $VER" "$PL" 2>/dev/null \
+    || $PB -c "Add :CFBundleShortVersionString string $VER" "$PL"
+  $PB -c "Set :CFBundleVersion $VER" "$PL" 2>/dev/null \
+    || $PB -c "Add :CFBundleVersion string $VER" "$PL"
+  codesign --force --deep --sign - "$MENU_BUILT" >/dev/null 2>&1 || true
+  rm -rf "$MENU_APP"
+  cp -R "$MENU_BUILT" "$MENU_APP"
+  codesign --force --deep --sign - "$MENU_APP" >/dev/null 2>&1 || true
+  echo "✅ $MENU_APP (меню-бар)"
+else
+  echo "⚠️  rumps не установился — меню-бар не собран (нужна сеть)"
+fi
+
 echo "✅ $APP (версия $VER)"
 echo "   Открыть: open \"$APP\""

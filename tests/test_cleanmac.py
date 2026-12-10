@@ -2209,6 +2209,28 @@ class TestAutopilotDiskGuard(unittest.TestCase):
             self.assertNotIn("close_browsers.on", f.read())
 
 
+class TestProcGrouping(unittest.TestCase):
+    """40–50 хелперов Edge должны схлопываться в одну строку."""
+
+    PS = ("%CPU RSS COMM\n"
+          "12.0 1048576 /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge\n"
+          " 8.0  524288 /Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Helper (Renderer)\n"
+          " 3.0  262144 /Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Helper (GPU)\n"
+          "40.0 2097152 /Applications/Xcode.app/Contents/MacOS/Xcode\n")
+
+    def test_helpers_merged(self):
+        rows = cm.parse_ps_procs(self.PS, 2, group=True)
+        names = [r[2] for r in rows]
+        self.assertIn("Microsoft Edge ×3", names)
+        edge = [r for r in rows if r[2].startswith("Microsoft Edge")][0]
+        self.assertEqual(edge[1], (1048576 + 524288 + 262144) * 1024)
+
+    def test_ungrouped_by_default(self):
+        # Старое поведение не меняется: список процессов как есть.
+        rows = cm.parse_ps_procs(self.PS, 10)
+        self.assertEqual(len(rows), 4)
+
+
 class TestAutopilotReliability(unittest.TestCase):
     """Heartbeat, watchdog, ротация и doctor — «как часы»."""
 

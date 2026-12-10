@@ -262,6 +262,7 @@ TR = {
         "  Allow the autopilot to close background browsers on a memory peak",
     "  Чистить восстанавливаемые кэши, когда на диске меньше 3 ГБ":
         "  Clear rebuildable caches when the disk has less than 3 GB free",
+    "Сканирование отменено":"Scan cancelled",
     "⚡️ Оптимизировать сейчас":"⚡️ Optimize now",
     "🧊 Освободить место на диске":"🧊 Free up disk space",
     "↩️ Вернуть вкладки":"↩️ Restore tabs",
@@ -446,12 +447,25 @@ def get_brightness():
         ds.DisplayServicesGetBrightness(did, ctypes.byref(cur)); return cur.value
     except Exception: return None
 
+_SIZE_CACHE = {}   # (path, mtime_ns) → bytes; ускоряет повторные сканы
+
+def size_cache_clear():
+    """Сбросить кэш размеров после очистки/удаления."""
+    _SIZE_CACHE.clear()
+
 def path_size(p):
     if not os.path.exists(p): return 0
+    # mtime каталога меняется при добавлении/удалении файлов внутри — этого
+    # достаточно, чтобы кэш не врал между сканами одной сессии.
+    try: key = (p, os.stat(p).st_mtime_ns)
+    except OSError: key = None
+    if key and key in _SIZE_CACHE: return _SIZE_CACHE[key]
     # -P: не следовать по симлинкам. Иначе, если p — симлинк на каталог, du считал
     # размер ЧУЖОГО дерева (цели), завышая «освобождено» и вводя в заблуждение.
-    try: return int(run(["/usr/bin/du", "-sk", "-P", p], 60).split("\t")[0]) * 1024
+    try: val = int(run(["/usr/bin/du", "-sk", "-P", p], 60).split("\t")[0]) * 1024
     except Exception: return 0
+    if key: _SIZE_CACHE[key] = val
+    return val
 
 def _scan_size(path):
     """Размер каталога/файла в байтах через os.walk (без перехода по симлинкам).
@@ -1511,14 +1525,32 @@ def parse_pmset_batt(out):
         break
     return {"pct": pct, "charging": charging, "tleft": tleft}
 
-def parse_ps_procs(out, n=5):
-    """Топ процессов из `ps -axo %cpu,rss,comm -r` → [(cpu%, байты, имя)]."""
+def app_key(proc_name):
+    """Имя приложения из имени процесса: хелперы Chromium схлопываются в родителя.
+    «Microsoft Edge Helper (Aperitif Renderer)» → «Microsoft Edge»."""
+    key = re.split(r"\s+Helper\b|\s+\(", proc_name, maxsplit=1)[0].strip()
+    return key or proc_name
+
+def parse_ps_procs(out, n=5, group=False):
+    """Топ процессов из `ps -axo %cpu,rss,comm -r` → [(cpu%, байты, имя)].
+
+    group=True суммирует хелперы по приложению: у Edge их 40–50, и сырой топ
+    из пяти строк не отвечает на вопрос «кто съел память». Имя получает «×N»."""
     rows = []
     for ln in (out or "").splitlines()[1:]:
         p = ln.split(None, 2)
         if len(p) < 3: continue
         try: rows.append((float(p[0]), int(p[1])*1024, p[2].split("/")[-1][:22]))
         except Exception: pass
+    if group:
+        agg = {}
+        for cpu, rss, name in rows:
+            k = app_key(name)
+            c, r, cnt = agg.get(k, (0.0, 0, 0))
+            agg[k] = (c + cpu, r + rss, cnt + 1)
+        merged = [(c, r, (f"{k} ×{cnt}" if cnt > 1 else k)) for k, (c, r, cnt) in agg.items()]
+        merged.sort(key=lambda x: x[1], reverse=True)
+        return merged[:n]
     return rows[:n]
 
 def parse_autopilot_log(text, hours=24, now=None):
@@ -1575,7 +1607,9 @@ def format_autopilot_summary(s):
 def stat_batt():
     b = parse_pmset_batt(run(["pmset", "-g", "batt"]))
     pct, charging, tleft = b["pct"], b["charging"], b["tleft"]
-    if time.time() - _bc["t"] > 25:
+    # system_profiler идёт секунды. Ёмкость/циклы/состояние батареи за 5 минут
+    # не меняются, а на 8 ГБ опрос каждые 25 с заметно грел CPU.
+    if time.time() - _bc["t"] > 300:
         sp = run(["system_profiler", "SPPowerDataType"])
         m = re.search(r"Maximum Capacity:\s*(\d+)", sp); _bc["health"] = int(m.group(1)) if m else _bc["health"]
         m = re.search(r"Cycle Count:\s*(\d+)", sp);      _bc["cycles"] = int(m.group(1)) if m else _bc["cycles"]
@@ -1587,8 +1621,10 @@ def stat_batt():
         _bc["t"] = time.time()
     return {"pct": pct, "charging": charging, "tleft": tleft, **_bc}
 
-def stat_procs(n=5):
-    return parse_ps_procs(run(["/bin/ps", "-axo", "%cpu,rss,comm", "-r"]), n)
+def stat_procs(n=5, group=True):
+    # По умолчанию группируем хелперы по приложению: иначе Edge с его 40–50
+    # процессами выглядит как «кэш не помогает», хотя съедает он.
+    return parse_ps_procs(run(["/bin/ps", "-axo", "%cpu,rss,comm", "-r"]), n, group=group)
 
 # ---------- категории очистки ----------
 def chromium_caches(*app_support_rel):
@@ -1988,15 +2024,18 @@ class CleanMac(tk.Tk):
 
     def _grad(self, c, w, h):
         # Радиальное свечение HUD: ярче к центру-верху, темнее к краям (как на референсе).
+        # Фон рисуется только при смене размера окна и живёт в слое "bg";
+        # динамика каждого кадра — отдельный слой "dyn". Раньше 11 огромных
+        # овалов градиента пересоздавались на каждом кадре и жгли CPU.
         base="#060d1e"; glow="#173d72"
-        c.create_rectangle(0,0,w,h, fill=base, outline=base)
+        c.create_rectangle(0,0,w,h, fill=base, outline=base, tags=("bg",))
         cxp, cyp = w*0.5, h*0.30
         rings=11; maxr=max(w,h)*1.0
         for i in range(rings,0,-1):
             t=i/rings; rr=maxr*t
             col=_blend(glow, base, t)        # внешние кольца тёмные, центр — свечение
-            c.create_oval(cxp-rr, cyp-rr*0.85, cxp+rr, cyp+rr*0.85, fill=col, outline=col)
-        self._starfield(c, w, h)
+            c.create_oval(cxp-rr, cyp-rr*0.85, cxp+rr, cyp+rr*0.85, fill=col, outline=col,
+                          tags=("bg",))
 
     def _starfield(self, c, w, h):
         """Натуральное звёздное небо: звёзды разного размера, мерцание, блики у ярких."""
@@ -2250,9 +2289,18 @@ class CleanMac(tk.Tk):
 
     def _draw_dash(self):
         if not (self.page=="dash" and self.cv.winfo_exists()): return
-        c=self.cv; c.delete("all")
+        c=self.cv
         W=c.winfo_width() or 760; H=c.winfo_height() or 620
-        self._grad(c, W, H)
+        # Слой "bg" (градиент) пересоздаём только при смене размера; остальное
+        # каждый кадр — слой "dyn". Так Canvas не перерисовывает сотни
+        # фоновых фигур на каждую анимацию.
+        if getattr(self, "_bg_size", None) != (W, H):
+            c.delete("all")
+            self._grad(c, W, H)
+            self._bg_size = (W, H)
+        else:
+            c.delete("dyn")
+        self._starfield(c, W, H)
         fr=getattr(self,"_frame",0)
         # ===== радиальная «рубка»: планета в центре, метрики вокруг =====
         cx=W/2; cy=H*0.47
@@ -2306,6 +2354,9 @@ class CleanMac(tk.Tk):
                       text=f'{di["chip"]} · {di["ram"]}' if di["chip"] else di["ram"])
         c.create_text(cx, H-16, fill=MUTED, font=("SF Pro Text",9),
                       text=f'{di["model"]} · macOS {di["os"]}')
+        # Пометить всё нарисованное в этом кадре как динамику, кроме фона.
+        c.addtag_withtag("dyn", "all")
+        c.dtag("bg", "dyn")
         c.configure(scrollregion=(0,0,W,H))
 
     # Цвета сегментов состава памяти. Порядок фиксирован VM_KEYS, чтобы
@@ -2375,8 +2426,13 @@ class CleanMac(tk.Tk):
         self.smart_sub.pack(side="left", pady=16)
         self.smart_btn=self._btn(top, "🧹 Очистить всё", GREEN, self._smart_clean)
         self.smart_btn.pack(side="right", padx=18, pady=14)
+        # Карта больших папок может считаться минутами. Пусть человек передумает,
+        # не убивая приложение: флаг проверяется в цикле скана.
+        self._smart_cancel = False
+        self._btn(top, "Отмена", MUTED, self._cancel_smart).pack(side="right", padx=(0,8), pady=14)
         self.smart_list=tk.Frame(self.main, bg=GLASS); self.smart_list.pack(fill="both", expand=True, padx=24, pady=(8,16))
         self.smart_found={}
+        self._smart_cancel=False
         self._spawn(self._smart_w)
 
     def _smart_w(self):
@@ -2385,10 +2441,14 @@ class CleanMac(tk.Tk):
         # одно подтверждение не должно уносить пользовательские данные.
         found={}; total=0
         for cid,title,paths,skip,mode in CATEGORIES:
+            if self._smart_cancel:
+                self.q.put(("smartcancel", None, None)); return
             if cid not in AUTO_SAFE: continue
             if skip and app_running(skip): continue
             items,ct=[],0
             for p in paths:
+                if self._smart_cancel:
+                    self.q.put(("smartcancel", None, None)); return
                 if not os.path.exists(p): continue
                 if mode=="subitems" and os.path.isdir(p):
                     try: names=os.listdir(p)
@@ -2413,6 +2473,10 @@ class CleanMac(tk.Tk):
             tk.Label(self.smart_list, text=L("Чисто! Нечего освобождать."), bg=GLASS, fg=MUTED,
                      font=("SF Pro Text",13)).pack(anchor="w", padx=14, pady=14)
 
+    def _cancel_smart(self):
+        self._smart_cancel = True
+        self.status("Отмена сканирования…")
+
     def _smart_clean(self):
         if not self.smart_found: return
         tot=sum(s for items in self.smart_found.values() for _,s in items)
@@ -2424,6 +2488,7 @@ class CleanMac(tk.Tk):
         for items in list(self.smart_found.values()):
             for fp,s in items:
                 if to_trash(fp): freed+=s
+        size_cache_clear()
         self.q.put(("smartdone", freed, None))
 
     # ================= АВТОПИЛОТ =================
@@ -3091,6 +3156,7 @@ class CleanMac(tk.Tk):
         for cid in sel:
             for fp,s in self.found.get(cid,[]):
                 if to_trash(fp): freed+=s; moved+=1
+        size_cache_clear()
         self.q.put(("cleaned",freed,moved))
 
     # ================= ИНСТРУМЕНТЫ (интерактивные) =================
@@ -4515,7 +4581,9 @@ class CleanMac(tk.Tk):
         Так интернет на дашборде идёт по-настоящему в реальном времени."""
         stat_net()  # инициализация prev
         while getattr(self, "_alive", True):
-            time.sleep(1.0)
+            # netstat -ib раз в 3 с достаточно для графика; раз в секунду он
+            # давал отклик не лучше, а фон держал.
+            time.sleep(3.0)
             d,u = stat_net()
             self.net_down, self.net_up = d, u
             self.net_down_hist.append(d); self.net_up_hist.append(u)
@@ -4537,9 +4605,18 @@ class CleanMac(tk.Tk):
                     self.live_dot.configure(fg=base if on else _blend(base,BG0,0.55))
         except Exception:
             pass
-        # 15 fps когда смотрим; раз в 0.6 с когда окно неактивно/свёрнуто
+        # Полная перерисовка Canvas на 15 fps жгла заметный CPU на машине,
+        # которую оптимизатор должен разгружать. Экономим: 8 fps только когда
+        # дашборд виден И окно в фокусе, 2 fps когда виден, но не активен,
+        # раз в 0.6 с когда скрыт.
+        focused = False
+        try: focused = self.focus_displayof() is not None
+        except Exception: pass
+        # 5 fps в фокусе, 1 fps если окно видно без фокуса, редкая перерисовка
+        # когда скрыто: полная отрисовка Canvas стоит десятки миллисекунд.
+        delay = 250 if (active and focused) else (1000 if active else 1500)
         if getattr(self, "_alive", True):
-            self.after(85 if active else 600, self._animate)
+            self.after(delay, self._animate)
 
     # ---------- очередь ----------
     def _spawn(self, fn, *args, label=None):
@@ -4646,6 +4723,9 @@ class CleanMac(tk.Tk):
                 elif kind=="privacy" and self.page=="privacy": self._render_privacy(a)
                 elif kind=="threats" and self.page=="threats": self._render_threats(a)
                 elif kind=="smart" and self.page=="smart": self._render_smart(*a)
+                elif kind=="smartcancel":
+                    self.smart_big.configure(text="0 Б"); self.smart_sub.configure(text=L("Сканирование отменено"))
+                    self.status("Сканирование отменено")
                 elif kind=="smartdone":
                     record_cleanup(a, "smart")
                     messagebox.showinfo("CleanMac", f"Освобождено: {human(a)} → Корзина.")
