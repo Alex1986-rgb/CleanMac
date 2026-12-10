@@ -16,6 +16,8 @@ cask "cleanmac" do
   depends_on macos: ">= :big_sur"
 
   app "CleanMac.app"
+  # Отдельный LSUIElement-бандл: значок в строке меню с ОЗУ/swap/диском.
+  app "CleanMacMenu.app"
 
   # Сборка не нотаризована (нужен Apple Developer ID). Homebrew сам снимает
   # метку карантина при установке каска, поэтому через brew приложение

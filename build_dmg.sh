@@ -64,6 +64,24 @@ if [ "$HAVE_PI" = 1 ]; then
     && echo "▶ Ad-hoc подпись поставлена" \
     || echo "⚠️  Ad-hoc подпись не встала — проверьте вручную"
 
+  # Меню-бар — отдельный LSUIElement-бандл. Без него в DMG его просто нет,
+  # хотя приложение о нём рассказывает.
+  if "$PY" -m pip install --quiet rumps 2>/dev/null; then
+    "$PY" -m PyInstaller --windowed --name CleanMacMenu --icon CleanMac.icns \
+          --target-arch universal2 --osx-bundle-identifier ru.krylan.cleanmac.menubar \
+          --noconfirm menubar.py 2>/dev/null
+    MPL="dist/CleanMacMenu.app/Contents/Info.plist"
+    plutil -replace CFBundleShortVersionString -string "$VER" "$MPL"
+    plutil -replace CFBundleVersion            -string "$VER" "$MPL"
+    plutil -insert LSUIElement -bool true "$MPL" 2>/dev/null \
+      || plutil -replace LSUIElement -bool true "$MPL"
+    codesign --force --sign - --timestamp=none "dist/CleanMacMenu.app" 2>/dev/null || true
+    cp -R "dist/CleanMacMenu.app" "$STAGE/"
+    echo "▶ Меню-бар CleanMacMenu.app собран"
+  else
+    echo "⚠️  rumps не установился — меню-бар в DMG не попадёт"
+  fi
+
   cp -R "dist/$NAME.app" "$STAGE/"
 else
   SRC=""
